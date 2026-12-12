@@ -24,6 +24,8 @@ import { pauseExpiredCampaigns } from "@/lib/campaigns/schedule";
 import { formatRomeInput, parseRomeInput } from "@/lib/campaigns/rome-time";
 import { encryptToken } from "@/lib/meta/oauth";
 import { getDMQueue, getRedisConnection, type DmQueueJob } from "@/lib/queue/client";
+import { reviewAdComments } from "@/lib/polling/ad-review";
+import { adMediaFor, reconcileComments } from "@/lib/polling/comment-reconciler";
 import { createDMWorker } from "@/lib/queue/dm-worker";
 
 const dbUrl = process.env.TEST_DATABASE_URL;
@@ -39,6 +41,22 @@ let worker: Worker<DmQueueJob>;
 let events: QueueEvents;
 let follows: boolean | null = null;
 let beforeFollowCheck: (() => Promise<unknown>) | undefined;
+const sends: string[] = [];
+let rejectPublicOnce = false;
+const poll: Record<string, { id: string; createdTime: string; message: string; from: { id: string } }[]> = {};
+async function receiveComment(id: string, media: string, post: string | null, text: string, createdAt = new Date()) {
+  const raw = JSON.stringify({
+    id: "event-" + id, event: "comment.received", account: { id: "zernio-test", platform: "instagram" },
+    comment: { id, platformPostId: media, text, author: { id: "reader-" + id }, createdAt,
+      ad: post ? { id: "campaign-ad", originalMediaId: post } : null },
+  });
+  const result = await webhook(new Request("http://localhost/api/zernio/webhook/test", {
+    method: "POST", body: raw, headers: { "x-zernio-signature": createHmac("sha256", webhookSecret).update(raw).digest("hex") },
+  }), { params: Promise.resolve({ workspaceId: state.workspaceId }) });
+  expect(result.status).toBe(200);
+  return getDMQueue().getJob("comment_" + igId + "_" + id);
+}
+
 const sent: { message: string; buttons?: { payload?: string }[] }[] = [];
 
 function request(method: string, body: unknown, id?: string) {
@@ -103,7 +121,7 @@ describe.skipIf(!dbUrl || !redisUrl)("Zernio automation through PostgreSQL and R
     for (const migration of readdirSync(root, { withFileTypes: true }).filter((d) => d.isDirectory()).sort((a, b) => a.name.localeCompare(b.name))) {
       await sql.query(readFileSync(path.join(root, migration.name, "migration.sql"), "utf8"));
     }
-    state.db = new PrismaClient({ adapter: new PrismaPg({ connectionString: dbUrl }, { schema }) });
+    state.db = new PrismaClient({ adapter: new PrismaPg({ connectionString: dbUrl, options: `-c search_path=${schema}` }, { schema }) });
     const owner = await state.db.user.create({ data: {} });
     const workspace = await state.db.workspace.create({ data: { name: "Isolated triggers", ownerId: owner.id } });
     state.workspaceId = workspace.id;
@@ -118,6 +136,17 @@ describe.skipIf(!dbUrl || !redisUrl)("Zernio automation through PostgreSQL and R
     vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
       const target = new URL(url);
       expect(target.origin).toBe("https://zernio.com");
+      if (target.pathname.startsWith("/api/v1/inbox/comments/")) {
+        const media = target.pathname.split("/")[5];
+        if (init?.method !== "POST") return Response.json({ comments: poll[media] ?? [] });
+        const body = JSON.parse(String(init.body));
+        if (rejectPublicOnce && body.commentId === "partial") {
+          rejectPublicOnce = false;
+          return new Response(null, { status: 429 });
+        }
+        sends.push(target.pathname.endsWith("private-reply") ? target.pathname : target.pathname + "/" + body.commentId + "/public");
+        return Response.json({ data: { commentId: "reply", messageId: "dm" } });
+      }
       if (target.pathname.endsWith("/instagram/stories")) return Response.json({ data: [
         { id: "story-1", mediaType: "IMAGE", timestamp: "2026-11-09T10:00:00Z" },
         { id: "story-2", mediaType: null, timestamp: null, mediaUrl: null },
@@ -283,4 +312,147 @@ describe.skipIf(!dbUrl || !redisUrl)("Zernio automation through PostgreSQL and R
       scheduleEndsAt: formatRomeInput(new Date(Date.now() - 10 * 60_000)) });
     expect((await PATCH(request("PATCH", { isActive: true }, elapsed.id))).status).toBe(400);
   });
+
+  it("routes the six ad and three organic examples, deduplicates and recovers only new ad comments", async () => {
+    const base = { workspaceId: state.workspaceId, instagramAccountId: accountId, dmMessage: "test",
+      publicReplyEnabled: true, publicReplyMessage: "check inbox", enabledAt: new Date() };
+    await state.db.automation.createMany({ data: [
+      { ...base, name: "Study", postId: "study", keywords: ["Study"] },
+      { ...base, name: "CEnT", postId: "cent", keywords: ["CEnT-S", "cent_s"] },
+    ] });
+    const samples = ["CEnT-s", "CEnT-S", "CEnT-S", "CEnT-s", "Study", "study", "Study", "Cent-s", "cent_s"];
+    await Promise.all(samples.map(async (text, i) => {
+      const post = text.toLowerCase() === "study" ? "study" : "cent";
+      const media = i < 6 ? "ad-" + post : post;
+      const id = "case-" + i;
+      const job = await receiveComment(id, media, i < 6 ? post : null, text);
+      await finish(job);
+      for (const action of ["private-reply", "public"]) {
+        expect(sends).toContain("/api/v1/inbox/comments/" + media + "/" + id + "/" + action);
+      }
+    }));
+    expect(sends).toHaveLength(18);
+    const repeated = await receiveComment("case-0", "ad-cent", "cent", "cent-s");
+    await finish(repeated);
+    await repeated!.remove();
+    await finish(await receiveComment("case-0", "ad-cent", "cent", "cent-s"));
+    await finish(await receiveComment("wrong", "ad-cent", "cent", "study"));
+    await finish(await receiveComment("unrelated", "unknown", "unknown-post", "study"));
+    await finish(await receiveComment("past", "ad-study", "study", "study", new Date(0)));
+    expect(sends).toHaveLength(18);
+    await finish(await receiveComment("second", "ad2", "study", "Study"));
+    const ads = await adMediaFor(state.workspaceId, igId);
+    expect(ads.find(a => a.mediaId === "ad2")?.firstCommentId).toBe("second");
+    expect(ads.filter(a => a.postId === "study").map(a => a.mediaId).sort()).toEqual(["ad-study", "ad2"]);
+    expect(await adMediaFor("unrelated", igId)).toEqual([]);
+    expect(await adMediaFor(state.workspaceId, "another-account")).toEqual([]);
+    poll.ad2 = ["historical", "undated", "missed", "second"].map(id => ({
+      id, message: "study", from: { id: "reader-" + id },
+      createdTime: id === "undated" ? "" : new Date(Date.now() - (id === "historical" ? 60000 : 0)).toISOString(),
+    }));
+    await reconcileComments();
+    await vi.waitFor(async () => {
+      expect(await state.db.dmLog.count({ where: { commentId: "missed", status: "SENT", publicReplySentAt: { not: null } } })).toBe(1);
+    }, { timeout: 5000 });
+    await reconcileComments();
+    expect(sends).toHaveLength(22);
+    expect(sends.filter(x => x.includes("/ad2/missed/"))).toHaveLength(2);
+  }, 30000);
+
+  it("handles a burst of concurrent ad deliveries with duplicate webhooks", async () => {
+    await state.db.automation.create({ data: {
+      workspaceId: state.workspaceId, instagramAccountId: accountId, dmMessage: "test",
+      publicReplyEnabled: true, publicReplyMessage: "check inbox", name: "burst",
+      postId: "burst", keywords: ["offer"],
+    } });
+    const count = 60;
+    const durations: number[] = [];
+    const acknowledgements: number[] = [];
+    const start = performance.now();
+    const seen = new Set<string>();
+    const onComplete = (job: { id?: string }) => {
+      if (!job.id?.startsWith("comment_" + igId + "_load-")) return;
+      seen.add(job.id);
+      durations.push(performance.now() - start);
+    };
+    worker.on("completed", onComplete);
+    try {
+      await Promise.all(Array.from({ length: count }, async (_, i) => {
+        const id = "load-" + i;
+        const push = () => receiveComment(id, "ad-burst-" + (i % 3), "burst", "offer");
+        await Promise.all(i % 3 === 0 ? [push(), push()] : [push()]);
+        acknowledgements.push(performance.now() - start);
+      }));
+      await vi.waitFor(() => expect(seen.size).toBe(count), { timeout: 15000, interval: 20 });
+    } finally {
+      worker.off("completed", onComplete);
+    }
+    const elapsed = Math.max(...durations);
+    const calls = sends.filter(url => url.includes("/ad-burst-"));
+    expect(new Set(calls).size).toBe(2 * count);
+    expect(calls).toHaveLength(2 * count);
+    expect(await state.db.dmLog.count({ where: {
+      commentId: { startsWith: "load-" }, status: "SENT", publicReplySentAt: { not: null },
+    } })).toBe(count);
+    const quantile = (values: number[], p: number) => Math.round(values.sort((a,b) => a-b)[Math.ceil(values.length * p) - 1]);
+    console.log("ad-burst-ms", {
+      elapsed: Math.round(elapsed), p50: quantile(durations, .5), p95: quantile(durations, .95),
+      receiptP95: quantile(acknowledgements, .95),
+    });
+  }, 30000);
+
+  it("only previews untracked recent comments for the selected connection and unique campaign", async () => {
+    const now = Date.now();
+    const history = (id: string, time: number, post = "review-post") => ({
+      id: "event-" + id, event: "comment.received", account: { id: "zernio-test", platform: "instagram" },
+      comment: { id, platformPostId: "review-ad", text: "Review", author: { id: "reader" },
+        createdAt: new Date(time).toISOString(), ad: { originalMediaId: post } },
+    });
+    const data = {
+      workspaceId: state.workspaceId, instagramAccountId: accountId, dmMessage: "test",
+      name: "Review only", postId: "review-post", keywords: ["review"], createdAt: new Date(now - 3600000),
+    };
+    const a = await state.db.automation.create({ data });
+    await state.db.dmLog.create({ data: {
+      workspaceId: state.workspaceId, instagramAccountId: accountId, automationId: a.id,
+      commentId: "tracked", commenterId: "reader", commentText: "Review", dmDeliveryUnconfirmed: true,
+    } });
+    const test = history("candidate", now);
+    const before = sends.length;
+    const rows = await state.db.$transaction(async tx => {
+      await tx.$executeRaw`SET TRANSACTION READ ONLY`;
+      return reviewAdComments(tx, state.workspaceId, accountId, [
+        test, test, history("expired", 0), history("tracked", now), history("wrong", now, "other"),
+        { ...test, account: { id: "another", platform: "instagram" } },
+      ], now);
+    }, { isolationLevel: "RepeatableRead" });
+    expect(rows.map(r => r.status)).toEqual([
+      "manual_review", "outside_review_window", "already_tracked", "no_unique_original_campaign",
+    ]);
+    await state.db.automation.create({ data });
+    expect((await reviewAdComments(state.db, state.workspaceId, accountId, [test], now))[0].status)
+      .toBe("no_unique_original_campaign");
+    expect(sends).toHaveLength(before);
+    expect(await state.db.dmLog.count({ where: { commentId: "candidate" } })).toBe(0);
+  });
+
+  it("recovers a rejected public reply without repeating the successful DM", async () => {
+    await state.db.automation.create({ data: {
+      workspaceId: state.workspaceId, instagramAccountId: accountId, dmMessage: "test",
+      publicReplyEnabled: true, publicReplyMessage: "check inbox", name: "partial",
+      postId: "partial-post", keywords: ["retry"],
+    } });
+    const created = new Date();
+    rejectPublicOnce = true;
+    await finish(await receiveComment("partial", "partial-ad", "partial-post", "Retry", created));
+    const calls = () => sends.filter(url => url.includes("/partial-ad/partial/"));
+    expect(calls()).toEqual(["/api/v1/inbox/comments/partial-ad/partial/private-reply"]);
+    poll["partial-ad"] = [{ id: "partial", message: "retry", createdTime: created.toISOString(), from: { id: "reader-partial" } }];
+    await reconcileComments();
+    await vi.waitFor(() => expect(calls()).toHaveLength(2), { timeout: 5000 });
+    expect(calls()[1]).toBe("/api/v1/inbox/comments/partial-ad/partial/public");
+    await vi.waitFor(async () => expect(await state.db.dmLog.count({ where: {
+      commentId: "partial", status: "SENT", publicReplySentAt: { not: null }, attempts: 1,
+    } })).toBe(1));
+  }, 15000);
 });

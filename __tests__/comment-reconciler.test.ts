@@ -45,34 +45,38 @@ describe("adMediaFor", () => {
   });
 
   it("returns the ad media ids seen for the post", async () => {
-    mockPrisma.$queryRaw.mockResolvedValue([{ mediaId: AD }]);
-    await expect(adMediaFor(POST)).resolves.toEqual([AD]);
+    mockPrisma.$queryRaw.mockResolvedValue([{ mediaId: AD, postId: POST, firstSeen: new Date(0) }]);
+    await expect(adMediaFor("workspace", "owner")).resolves.toEqual([expect.objectContaining({ mediaId: AD })]);
   });
 
   it("never returns the post itself, so it is not swept twice", async () => {
     mockPrisma.$queryRaw.mockResolvedValue([
-      { mediaId: AD },
-      { mediaId: POST },
+      { mediaId: AD, postId: POST, firstSeen: new Date(0) },
+      { mediaId: POST, postId: POST },
     ]);
-    await expect(adMediaFor(POST)).resolves.toEqual([AD]);
+    await expect(adMediaFor("workspace", "owner")).resolves.toEqual([expect.objectContaining({ mediaId: AD })]);
   });
 
   it("drops rows without a media id", async () => {
     mockPrisma.$queryRaw.mockResolvedValue([
       { mediaId: null },
-      { mediaId: AD },
+      { mediaId: AD, postId: POST, firstSeen: new Date(0) },
     ]);
-    await expect(adMediaFor(POST)).resolves.toEqual([AD]);
+    await expect(adMediaFor("workspace", "owner")).resolves.toEqual([expect.objectContaining({ mediaId: AD })]);
   });
 
   it("returns nothing when the post was never boosted", async () => {
     mockPrisma.$queryRaw.mockResolvedValue([]);
-    await expect(adMediaFor(POST)).resolves.toEqual([]);
+    await expect(adMediaFor("workspace", "owner")).resolves.toEqual([]);
   });
 
   it("swallows a query failure, leaving the post itself still swept", async () => {
     mockPrisma.$queryRaw.mockRejectedValue(new Error("connection lost"));
-    await expect(adMediaFor(POST)).resolves.toEqual([]);
+    mockPrisma.automation.findMany.mockResolvedValue([{ keywords: ["AI"], postId: POST, instagramAccount: { id: "c", workspaceId: "workspace", instagramId: "owner" } }]);
+    readComments.mockResolvedValue([]);
+    mockPrisma.operationalEvent.create.mockResolvedValue({});
+    await reconcileComments();
+    expect(readComments).toHaveBeenCalledWith(expect.objectContaining({ mediaId: POST }));
   });
 });
 

@@ -45,13 +45,14 @@ export async function processInstagramWebhook({ payload: incoming, provider, wor
         "process-comment",
         {
           instagramAccountId: event.instagramAccountId,
-          accountConnectionId: accountMap.get(event.instagramAccountId)?.id,
+          accountConnectionId: account.id,
           commentId: event.commentId,
           commentText: event.commentText,
           commenterId: event.commenterId,
           commenterName: event.commenterName,
           mediaId: event.mediaId,
           originalMediaId: event.originalMediaId,
+          ...(event.triggeredAt !== undefined ? { triggeredAt: event.triggeredAt } : {}),
           source: "WEBHOOK",
         },
         {
@@ -59,7 +60,8 @@ export async function processInstagramWebhook({ payload: incoming, provider, wor
         }
       );
 
-      if (account) {
+      // Zernio already scoped the event at insert time.
+      if (!workspaceId) {
         await prisma.webhookEvent.update({
           where: { id: webhookEvent.id },
           data: { workspaceId: account.workspaceId },

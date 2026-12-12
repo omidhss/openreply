@@ -43,3 +43,26 @@ describe('Zernio event boundary', () => {
     }
   });
 });
+
+describe("Zernio ad metadata", () => {
+  const account = { zernioAccountId: "connected", instagramId: "owner" };
+  function parse(ad: unknown) {
+    return normalizeZernioEvent({ account, payload: {
+      id: "evt", event: "comment.received", account: { id: "connected", platform: "instagram" },
+      comment: { id: "comment", platformPostId: "copy", author: { id: "person" }, text: "study", ad },
+    } })!;
+  }
+  it.each([undefined, null, {}, { originalMediaId: "copy" }, { originalMediaId: "  " }, { originalMediaId: 123 }])(
+    "preserves direct routing with incomplete or self-referential metadata %j", (ad) => {
+      const [event] = parseCommentEvents(parse(ad));
+      expect(event.mediaId).toBe("copy");
+      expect(event.originalMediaId).toBeUndefined();
+    });
+  it("retains the original without requiring a separate ad id", () => {
+    expect(parseCommentEvents(parse({ originalMediaId: "original" }))[0].originalMediaId).toBe("original");
+  });
+  it("keeps the original and the distinct advertisement id for recovery", () => {
+    expect(parse({ originalMediaId: "original", id: "promotion" }).entry[0].changes?.[0].value.media)
+      .toEqual({ id: "copy", original_media_id: "original", ad_id: "promotion", media_product_type: "AD" });
+  });
+});

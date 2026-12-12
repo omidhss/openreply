@@ -10,6 +10,12 @@ const envelopeSchema = z.object({
   account: z.object({ id: z.string(), platform: z.literal('instagram') }),
   comment: z.object({
     id: z.string().min(1), platformPostId: z.string().min(1), text: z.string(),
+    // Optional ad metadata must never invalidate an otherwise usable comment.
+    ad: z.object({
+      id: z.string().trim().min(1).optional().catch(undefined),
+      originalMediaId: z.string().trim().min(1),
+    }).optional().catch(undefined),
+    createdAt: z.string().nullish().catch(undefined),
     author: z.object({ id: z.string().min(1), username: z.string().optional() }),
   }).optional(),
   message: z.object({
@@ -44,7 +50,20 @@ export function normalizeZernioEvent({ payload, account }: {
   const { event, comment, message, metadata, conversation, statusAt, timestamp } = parsed.data;
   const entry: InstagramPayload['entry'][number] = { id: account.instagramId, time: Date.now() };
   if (event === 'comment.received' && comment) {
-    entry.changes = [{ field: 'comments', value: { id: comment.id, text: comment.text, from: comment.author, media: { id: comment.platformPostId } } }];
+    const original = comment.ad?.originalMediaId;
+    const created = Date.parse(comment.createdAt ?? '');
+    entry.changes = [{ field: 'comments', value: {
+      id: comment.id, text: comment.text, from: comment.author,
+      media: {
+        id: comment.platformPostId,
+        ...(original && original !== comment.platformPostId ? {
+          original_media_id: original,
+          ...(comment.ad?.id ? { ad_id: comment.ad.id } : {}),
+          media_product_type: 'AD',
+        } : {}),
+      },
+      ...(Number.isFinite(created) ? { created_time_ms: created } : {}),
+    } }];
   } else if (event === 'message.received' && message?.direction === 'incoming') {
     const sender = { id: message.sender.id };
     const conversationId = message.conversationId ?? conversation?.id;

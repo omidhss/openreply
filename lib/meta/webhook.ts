@@ -45,6 +45,7 @@ export interface WebhookCommentEvent {
    * matching has to consider it as well as mediaId.
    */
   originalMediaId?: string;
+  triggeredAt?: number;
 }
 
 interface WebhookEntry {
@@ -55,6 +56,7 @@ interface WebhookEntry {
     value: {
       id?: string;
       comment_id?: string;
+      created_time_ms?: number;
       text?: string;
       from?: {
         id?: string;
@@ -163,6 +165,7 @@ export function parseCommentEvents(payload: WebhookPayload): WebhookCommentEvent
         commenterName: value.from?.username,
         mediaId,
         originalMediaId,
+        ...(Number.isFinite(value.created_time_ms) ? { triggeredAt: value.created_time_ms } : {}),
       });
     }
   }

@@ -75,6 +75,8 @@ export async function reconcileComments(): Promise<void> {
       id: true,
       name: true,
       postId: true,
+      enabledAt: true,
+      scheduleStartsAt: true,
       matchAnyPost: true,
       matchAnyWord: true,
       keywords: true,
@@ -98,11 +100,23 @@ export async function reconcileComments(): Promise<void> {
   const sinceMs = Date.now() - LOOKBACK_HOURS * 60 * 60 * 1000;
   const tokenCache = new Map<string, InstagramContext | null>();
 
+  // Read webhook history once per connected account, not once per campaign.
+  const mappings = new Map<string, AdMedia[]>();
   for (const automation of automations) {
+    const account = automation.instagramAccount;
+    if (automation.postId && !mappings.has(account.id)) {
+      try {
+        mappings.set(account.id, await adMediaFor(account.workspaceId, account.instagramId));
+      } catch {
+        mappings.set(account.id, []);
+        console.warn(JSON.stringify({ event: "ad_lookup_failed", accountId: account.id }));
+      }
+    }
     const stat = await sweepCampaign({
       automation: automation,
       sinceMs: sinceMs,
       tokenCache: tokenCache,
+      ads: mappings.get(account.id) ?? [],
     }).catch(
       (error): SweepStat => ({
         campaign: automation.name,
@@ -121,11 +135,15 @@ async function sweepCampaign({
   automation,
   sinceMs,
   tokenCache,
+  ads,
 }: {
+  ads: AdMedia[];
   automation: {
     id: string;
     name: string;
     postId: string | null;
+    enabledAt: Date | null;
+    scheduleStartsAt: Date | null;
     matchAnyPost: boolean;
     matchAnyWord: boolean;
     keywords: string[];
@@ -174,9 +192,14 @@ async function sweepCampaign({
   // Which media this campaign covers: its own post, or the recent feed if it
   // matches any post.
   const mediaIds: string[] = [];
+  const discovery = new Map<string, AdMedia>();
   if (automation.postId) {
     mediaIds.push(automation.postId);
-    mediaIds.push(...(await adMediaFor(automation.postId)));
+    for (const ad of ads) {
+      if (ad.postId !== automation.postId) continue;
+      mediaIds.push(ad.mediaId);
+      if (account.provider === "ZERNIO") discovery.set(ad.mediaId, ad);
+    }
   } else if (automation.matchAnyPost) {
     try {
       const media = await getUserMedia({
@@ -193,12 +216,19 @@ async function sweepCampaign({
   const queue = getDMQueue();
 
   for (const mediaId of mediaIds) {
+    // Do not turn newly discovered ads into an implicit historical backfill.
+    const ad = discovery.get(mediaId);
+    const floor = Math.max(
+      sinceMs,
+      automation.enabledAt?.getTime() ?? 0,
+      automation.scheduleStartsAt?.getTime() ?? 0,
+    );
     let comments: InstagramComment[];
     try {
       comments = await getRecentMediaComments({
         context: accessToken,
         mediaId: mediaId,
-        sinceMs: sinceMs,
+        sinceMs: floor,
       });
     } catch (error) {
       stat.errors.push(`Comments ${mediaId}: ${errMessage(error)}`);
@@ -208,6 +238,12 @@ async function sweepCampaign({
     // Keep only comments that (a) aren't the account's own, (b) match the
     // keyword, and (c) have no reply from the account owner yet.
     const needsAction = comments.filter((c) => {
+      // The first event itself predates database insertion. Permit that exact
+      // ID to recover from a queue failure, without opening up older comments.
+      const created = Date.parse(c.timestamp);
+      if (ad && (!Number.isFinite(created) ||
+        (created < ad.firstSeen.getTime() && c.id !== ad.firstCommentId))) return false;
+      if (Number.isFinite(created) && created < floor) return false;
       const authorId = c.from?.id;
       if (!authorId || authorId === account.instagramId) return false;
 
@@ -250,7 +286,8 @@ async function sweepCampaign({
       },
     });
     const handledSet = new Set(logs.filter((log) => {
-      const dmStopped = log.status === "SENT" || log.status === "SKIPPED_PLAN_LIMIT" ||
+      if (log.status === "SKIPPED_PLAN_LIMIT" || log.status === "SKIPPED_RATE_LIMIT") return true;
+      const dmStopped = log.status === "SENT" || log.status === "SKIPPED_DEDUP" ||
         log.dmDeliveryUnconfirmed || log.attempts >= MAX_COMMENT_SEND_ATTEMPTS ||
         (log.status === "FAILED" && hasLegacyUnconfirmedDelivery(log.errorMessage));
       const replyStopped = !automation.publicReplyEnabled ||
@@ -297,39 +334,27 @@ async function sweepCampaign({
   return stat;
 }
 
-/**
- * Ad copies of a post, as seen in webhooks already received.
- *
- * Boosting a post gives it a second media id: comments left on the ad arrive
- * with the ad's `media.id` and the post's id in `original_media_id`. The sweep
- * would otherwise only ever look at the post itself, so a comment Meta fails to
- * deliver on the ad is lost for good — exactly the case this safety net exists
- * for, and the one where volume is highest.
- *
- * The ad ids are recovered from the webhooks themselves rather than from the
- * ads API, which would need ads_management on top of the permissions the app
- * already asks for. The trade-off: an ad becomes visible to the sweep only once
- * a single comment on it has arrived. That is enough for the failure being
- * covered here, where some webhooks arrive and others do not.
- */
-export async function adMediaFor(postId: string): Promise<string[]> {
-  try {
-    const rows = await prisma.$queryRaw<{ mediaId: string | null }[]>`
-      SELECT DISTINCT change->'value'->'media'->>'id' AS "mediaId"
-      FROM "WebhookEvent" w,
-           jsonb_array_elements(w.payload::jsonb->'entry') entry,
-           jsonb_array_elements(entry->'changes') change
-      WHERE change->>'field' = 'comments'
-        AND change->'value'->'media'->>'original_media_id' = ${postId}
-        AND w."createdAt" > now() - interval '90 days'
-    `;
-    return rows
-      .map((r) => r.mediaId)
-      .filter((id): id is string => Boolean(id) && id !== postId);
-  } catch {
-    // A failure here must not stop the sweep: the post itself is still checked.
-    return [];
-  }
+type AdMedia = { mediaId: string; postId: string; firstSeen: Date; firstCommentId: string };
+
+// Only accept mappings observed for this workspace and Instagram account.
+// Keep the earliest observation per mapping. Never read usernames or comment text.
+export async function adMediaFor(workspaceId: string, instagramId: string): Promise<AdMedia[]> {
+  const rows = await prisma.$queryRaw<AdMedia[]>`
+    SELECT DISTINCT ON (media->>'id', media->>'original_media_id')
+           media->>'id' AS "mediaId", media->>'original_media_id' AS "postId",
+           w."createdAt" AS "firstSeen", change->'value'->>'id' AS "firstCommentId"
+    FROM "WebhookEvent" w
+    CROSS JOIN LATERAL jsonb_array_elements(w.payload::jsonb->'entry') AS entry
+    CROSS JOIN LATERAL jsonb_array_elements(entry->'changes') AS change
+    CROSS JOIN LATERAL (SELECT change->'value'->'media' AS media) AS source
+    WHERE w."workspaceId" = ${workspaceId}
+      AND w."createdAt" > now() - interval '90 days'
+      AND entry->>'id' = ${instagramId}
+      AND change->>'field' = 'comments'
+      AND media->>'original_media_id' IS NOT NULL
+    ORDER BY 1, 2, w."createdAt", w.id
+  `;
+  return rows.filter(({ mediaId, postId }) => mediaId && postId && mediaId !== postId);
 }
 
 async function recordSweep(

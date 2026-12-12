@@ -286,23 +286,24 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
   const requeueAttempt = job.data.requeueAttempt ?? 0;
   const triggeredAt = job.data.triggeredAt ?? job.timestamp;
 
+  const commentScope = {
+    ...connectionScope(job.data),
+    // Match campaigns bound to this specific post, plus any-post campaigns.
+    // A comment left on an ad carries the ad's own media id, while the
+    // campaign is bound to the post the ad was created from, so both ids
+    // have to be considered or the comment is dropped without a trace.
+    OR: [
+      { postId: mediaId },
+      ...(originalMediaId ? [{ postId: originalMediaId }] : []),
+      { matchAnyPost: true },
+    ],
+    trigger: "COMMENT" as const,
+    instagramAccount: { instagramId: instagramAccountId },
+  };
   const automations = await prisma.automation.findMany({
     where: {
-      ...connectionScope(job.data),
-      // Match campaigns bound to this specific post, plus any-post campaigns.
-      // A comment left on an ad carries the ad's own media id, while the
-      // campaign is bound to the post the ad was created from, so both ids
-      // have to be considered or the comment is dropped without a trace.
-      OR: [
-        { postId: mediaId },
-        ...(originalMediaId ? [{ postId: originalMediaId }] : []),
-        { matchAnyPost: true },
-      ],
+      ...commentScope,
       ...activeCampaignWindow(),
-      trigger: "COMMENT",
-      instagramAccount: {
-        instagramId: instagramAccountId,
-      },
     },
     include: {
       instagramAccount: true,
@@ -319,8 +320,31 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
     orderBy: { createdAt: "asc" },
   });
 
+  // No comment text, usernames, message bodies or credentials in runtime logs.
+  const outcome = (result: string, automationId?: string) => {
+    console.info(JSON.stringify({
+      event: "comment_processing", result, automationId, commentId, mediaId,
+      originalMediaId, source: job.data.source, attempt: job.attemptsMade + 1,
+    }));
+  };
+  if (!automations.length) {
+    // Only unmatched comments pay for this diagnostic. Never retry a job
+    // because a diagnostic lookup failed.
+    try {
+      const configured = await prisma.automation.findFirst({
+        where: commentScope, select: { id: true },
+      });
+      outcome(configured ? "campaign_inactive" : "no_post_match", configured?.id);
+    } catch {
+      outcome("no_active_post_match");
+    }
+    return;
+  }
   for (const automation of automations) {
-    if (!isCampaignOpen(automation, triggeredAt)) continue;
+    if (!isCampaignOpen(automation, triggeredAt)) {
+      outcome("outside_campaign_window", automation.id);
+      continue;
+    }
     // "Any word" campaigns fire on every comment; otherwise require a keyword hit.
     const matchResult = automation.matchAnyWord
       ? { matched: true, matchedKeyword: null }
@@ -331,9 +355,11 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
         );
 
     if (!matchResult.matched) {
+      outcome("keyword_mismatch", automation.id);
       continue;
     }
 
+    outcome("matched", automation.id);
     const existingLog = await prisma.dmLog.findUnique({
       where: {
         automationId_commentId: {
@@ -359,15 +385,20 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
     // Skip only when there is genuinely nothing left to do. A comment whose DM
     // already sent but whose public reply never posted (e.g. it hit a rate
     // limit) must still come back so the public reply can be retried.
-    if (existingLog?.status === "SKIPPED_PLAN_LIMIT") continue;
+    if (existingLog?.status === "SKIPPED_PLAN_LIMIT") {
+      outcome("plan_limit", automation.id);
+      continue;
+    }
     if (
       !needsDm &&
       (alreadyPublicReplied || existingLog?.publicReplyDeliveryUnconfirmed || !automation.publicReplyEnabled)
     ) {
+      outcome(alreadyDmd ? "duplicate" : existingLog?.dmDeliveryUnconfirmed ? "dm_unconfirmed" : "attempts_exhausted", automation.id);
       continue;
     }
 
     if (!hasInstagramCredentials(automation.instagramAccount)) {
+      outcome("credentials_missing", automation.id);
       await prisma.dmLog.upsert({
         where: {
           automationId_commentId: {
@@ -402,6 +433,7 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
         `${job.id}:${automation.id}`
       );
     } catch {
+      outcome("credentials_unavailable", automation.id);
       await prisma.dmLog.upsert({
         where: {
           automationId_commentId: {
@@ -478,14 +510,17 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
           },
           data: { publicReplySentAt: new Date(), publicReplyError: null, publicReplyDeliveryUnconfirmed: false },
         });
+        outcome("public_reply_sent", automation.id);
       } catch (error) {
         if (error instanceof CampaignSendStopped) {
+          outcome("campaign_stopped", automation.id);
           await prisma.dmLog.update({
             where: { automationId_commentId: { automationId: automation.id, commentId } },
             data: { publicReplyDeliveryUnconfirmed: false },
           });
           continue;
         }
+        outcome(isConfirmedSendRejection(error) ? "public_reply_rejected" : "public_reply_unconfirmed", automation.id);
         console.error(
           "[DM Worker] Public comment reply failed:",
           formatError(error)
@@ -524,6 +559,7 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
       select: { automation: { select: { name: true } } },
     });
     if (privateReplyUsedBy) {
+      outcome("private_reply_used", automation.id);
       await prisma.dmLog.update({
         where: {
           automationId_commentId: { automationId: automation.id, commentId },
@@ -539,6 +575,7 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
 
     const usage = await reserveWorkspaceDMSend(automation.workspaceId);
     if (!usage.allowed) {
+      outcome("plan_limit", automation.id);
       await prisma.dmLog.update({
         where: {
           automationId_commentId: {
@@ -585,6 +622,7 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
       );
 
       if (rateLimit.shouldSkip) {
+        outcome("rate_limit", automation.id);
         await prisma.dmLog.update({
           where: {
             automationId_commentId: {
@@ -628,6 +666,7 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
             jobId: `comment_${instagramAccountId}_${commentId}_retry_${requeueAttempt + 1}`,
           }
         );
+        outcome("retry_scheduled", automation.id);
         continue;
       }
     }
@@ -663,6 +702,7 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
       throw error;
     }
     if (!claimed) {
+      outcome("dm_claim_skipped", automation.id);
       if (rateLimit?.reserved) await releaseDMSlot(instagramAccountId);
       await releaseWorkspaceDMReservation(automation.workspaceId, usage.periodStart);
       continue;
@@ -786,8 +826,10 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
           errorMessage: null,
         },
       });
+      outcome("dm_sent", automation.id);
     } catch (error) {
       if (error instanceof CampaignSendStopped) {
+        outcome("campaign_stopped", automation.id);
         if (rateLimit?.reserved) await releaseDMSlot(instagramAccountId);
         await releaseWorkspaceDMReservation(automation.workspaceId, usage.periodStart);
         await prisma.dmLog.update({
@@ -811,6 +853,7 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
           dmDeliveryUnconfirmed: isDeliveryUnconfirmed(sendError),
         },
       });
+      outcome(delivered ? "dm_sent_persistence_error" : isDeliveryUnconfirmed(sendError) ? "dm_unconfirmed" : "dm_rejected", automation.id);
       throw sendError;
     }
   }
