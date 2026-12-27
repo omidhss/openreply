@@ -11,6 +11,29 @@ jobs:
     name: TypeScript checks
     runs-on: ubuntu-latest
 
+    # Empty, throwaway databases for the tests. Major versions match production.
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:8
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -37,6 +60,10 @@ jobs:
 
       - name: Run tests
         run: npm test
+        env:
+          # Without these the database tests are skipped, not failed.
+          TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
+          TEST_REDIS_URL: redis://localhost:6379
 
       - name: Build
         run: npm run build
