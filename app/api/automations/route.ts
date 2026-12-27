@@ -193,30 +193,51 @@ export async function GET(request: NextRequest) {
       ? { instagramAccountId }
       : {};
 
-  await pauseExpiredCampaigns(workspaceId);
-
-  const automations = await prisma.automation.findMany({
-    where: { workspaceId, ...accountFilter },
-    include: {
-      instagramAccount: {
-        select: { username: true, instagramId: true },
-      },
-      _count: {
-        select: { dmLogs: true },
-      },
-      trackedLinks: {
-        select: {
-          id: true,
-          slug: true,
-          label: true,
-          destinationUrl: true,
-          _count: { select: { clicks: true } },
+  // Expired campaigns are paused before the list is read, so it shows them as
+  // paused. The counts don't depend on either, so they load alongside.
+  const listAutomations = async () => {
+    await pauseExpiredCampaigns(workspaceId);
+    return prisma.automation.findMany({
+      where: { workspaceId, ...accountFilter },
+      include: {
+        instagramAccount: {
+          select: { username: true, instagramId: true },
         },
-        orderBy: TRACKED_LINK_ORDER,
+        _count: {
+          select: { dmLogs: true },
+        },
+        trackedLinks: {
+          select: {
+            id: true,
+            slug: true,
+            label: true,
+            destinationUrl: true,
+            _count: { select: { clicks: true } },
+          },
+          orderBy: TRACKED_LINK_ORDER,
+        },
       },
-    },
-    orderBy: { createdAt: "desc" },
-  });
+      orderBy: { createdAt: "desc" },
+    });
+  };
+
+  const [automations, statusCounts, clickRows, keywordCounts] = await Promise.all([
+    listAutomations(),
+    prisma.dmLog.groupBy({
+      by: ["automationId", "status"],
+      where: { workspaceId },
+      _count: { _all: true },
+    }),
+    prisma.linkClick.findMany({
+      where: { workspaceId },
+      select: CLICK_ROW_SELECT,
+    }),
+    prisma.dmLog.groupBy({
+      by: ["automationId", "matchedKeyword"],
+      where: { workspaceId, matchedKeyword: { not: null } },
+      _count: { _all: true },
+    }),
+  ]);
 
   const automationsWithReports = await Promise.all(
     automations.map(async (automation) => {
@@ -234,23 +255,6 @@ export async function GET(request: NextRequest) {
       };
     })
   );
-
-  const [statusCounts, clickRows, keywordCounts] = await Promise.all([
-    prisma.dmLog.groupBy({
-      by: ["automationId", "status"],
-      where: { workspaceId },
-      _count: { _all: true },
-    }),
-    prisma.linkClick.findMany({
-      where: { workspaceId },
-      select: CLICK_ROW_SELECT,
-    }),
-    prisma.dmLog.groupBy({
-      by: ["automationId", "matchedKeyword"],
-      where: { workspaceId, matchedKeyword: { not: null } },
-      _count: { _all: true },
-    }),
-  ]);
 
   const analytics = new Map<
     string,

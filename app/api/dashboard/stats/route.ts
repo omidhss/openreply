@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getCurrentUserId, getCurrentWorkspaceId } from "@/lib/auth";
 import { prisma } from "@/lib/db/client";
 import { activeCampaignWindow } from "@/lib/campaigns/schedule";
+import { getCurrentWorkspaceContext } from "@/lib/workspace-access";
 import {
   calculateCtr,
   CLICK_ROW_SELECT,
@@ -11,15 +11,15 @@ import {
 } from "@/lib/tracking/analytics";
 
 export async function GET(request: NextRequest) {
-  const workspaceId = await getCurrentWorkspaceId();
-  if (!workspaceId) {
+  const context = await getCurrentWorkspaceContext();
+  if (!context) {
     return NextResponse.json(
       { success: false, error: "Unauthorized" },
       { status: 401 }
     );
   }
 
-  const userId = await getCurrentUserId();
+  const { userId, workspaceId } = context;
 
   const now = new Date();
   const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
@@ -37,42 +37,18 @@ export async function GET(request: NextRequest) {
     : {};
 
   const [
-    workspace,
-    instagramAccount,
     instagramAccounts,
     totalAutomations,
     activeAutomations,
-    dmsSentToday,
-    dmsSentWeek,
-    dmsSentMonth,
+    sentThisWeek,
     totalDMs,
     dmStatusCountsThisMonth,
-    clickRowsThisMonth,
     allClickRows,
     topKeywordRows,
     recentLogs,
     user,
     contactRows,
   ] = await Promise.all([
-    prisma.workspace.findUnique({
-      where: { id: workspaceId },
-      select: {
-        name: true,
-        dmsSentThisPeriod: true,
-      },
-    }),
-    prisma.instagramAccount.findFirst({
-      where: { workspaceId },
-      orderBy: { connectedAt: "desc" },
-      select: {
-        id: true,
-        username: true,
-        instagramId: true,
-        provider: true,
-        tokenExpiresAt: true,
-        webhookSubscribed: true,
-      },
-    }),
     prisma.instagramAccount.findMany({
       where: { workspaceId },
       orderBy: { connectedAt: "desc" },
@@ -90,29 +66,15 @@ export async function GET(request: NextRequest) {
     prisma.automation.count({
       where: { workspaceId, ...activeCampaignWindow(), ...accountFilter },
     }),
-    prisma.dmLog.count({
-      where: {
-        workspaceId,
-        status: "SENT",
-        createdAt: { gte: todayStart },
-        ...accountFilter,
-      },
-    }),
-    prisma.dmLog.count({
+    // One read covers today, the week and each bar of the daily chart.
+    prisma.dmLog.findMany({
       where: {
         workspaceId,
         status: "SENT",
         createdAt: { gte: weekStart },
         ...accountFilter,
       },
-    }),
-    prisma.dmLog.count({
-      where: {
-        workspaceId,
-        status: "SENT",
-        createdAt: { gte: monthStart },
-        ...accountFilter,
-      },
+      select: { createdAt: true },
     }),
     prisma.dmLog.count({
       where: { workspaceId, status: "SENT", ...accountFilter },
@@ -123,12 +85,8 @@ export async function GET(request: NextRequest) {
       _count: { _all: true },
     }),
     prisma.linkClick.findMany({
-      where: { workspaceId, createdAt: { gte: monthStart }, ...accountFilter },
-      select: CLICK_ROW_SELECT,
-    }),
-    prisma.linkClick.findMany({
       where: { workspaceId, ...accountFilter },
-      select: CLICK_ROW_SELECT,
+      select: { ...CLICK_ROW_SELECT, createdAt: true },
     }),
     prisma.dmLog.groupBy({
       by: ["matchedKeyword"],
@@ -144,12 +102,10 @@ export async function GET(request: NextRequest) {
         instagramAccount: { select: { username: true } },
       },
     }),
-    userId
-      ? prisma.user.findUnique({
-          where: { id: userId },
-          select: { name: true, email: true },
-        })
-      : Promise.resolve(null),
+    prisma.user.findUnique({
+      where: { id: userId },
+      select: { name: true, email: true },
+    }),
     // Distinct people who have interacted, counted as "contacts".
     prisma.dmLog.findMany({
       where: { workspaceId, ...accountFilter },
@@ -158,6 +114,11 @@ export async function GET(request: NextRequest) {
     }),
   ]);
 
+  const countSent = (from: Date, before?: Date) =>
+    sentThisWeek.filter(
+      ({ createdAt }) => createdAt >= from && (!before || createdAt < before)
+    ).length;
+
   const dailyDMs: { date: string; count: number }[] = [];
   for (let i = 6; i >= 0; i--) {
     const dayStart = new Date(todayStart);
@@ -165,22 +126,15 @@ export async function GET(request: NextRequest) {
     const dayEnd = new Date(dayStart);
     dayEnd.setDate(dayEnd.getDate() + 1);
 
-    const count = await prisma.dmLog.count({
-      where: {
-        workspaceId,
-        status: "SENT",
-        createdAt: { gte: dayStart, lt: dayEnd },
-        ...accountFilter,
-      },
-    });
-
     dailyDMs.push({
       date: dayStart.toLocaleDateString("en-US", { weekday: "short" }),
-      count,
+      count: countSent(dayStart, dayEnd),
     });
   }
 
-  const clicksThisMonth = countUniqueClicks(clickRowsThisMonth);
+  const clicksThisMonth = countUniqueClicks(
+    allClickRows.filter(({ createdAt }) => createdAt >= monthStart)
+  );
   const totalClicks = countUniqueClicks(allClickRows);
 
   const monthlyStatusSummary = summarizeDmStatuses(
@@ -189,12 +143,26 @@ export async function GET(request: NextRequest) {
       _count: row._count._all,
     }))
   );
+  const dmsSentMonth = monthlyStatusSummary.sent;
   const topKeywords = normalizeTopKeywords(
     topKeywordRows.map((row) => ({
       matchedKeyword: row.matchedKeyword,
       _count: row._count._all,
     }))
   );
+
+  // The newest connection, which is first in the list.
+  const newest = instagramAccounts[0];
+  const instagramAccount = newest
+    ? {
+        id: newest.id,
+        username: newest.username,
+        instagramId: newest.instagramId,
+        provider: newest.provider,
+        tokenExpiresAt: newest.tokenExpiresAt,
+        webhookSubscribed: newest.webhookSubscribed,
+      }
+    : null;
 
   const firstName =
     user?.name?.trim().split(/\s+/)[0] ||
@@ -206,14 +174,17 @@ export async function GET(request: NextRequest) {
     data: {
       userName: firstName,
       contactsCount: contactRows.length,
-      workspace,
+      workspace: {
+        name: context.workspace.name,
+        dmsSentThisPeriod: context.workspace.dmsSentThisPeriod,
+      },
       instagramAccount,
       instagramAccounts,
       selectedInstagramAccountId: selectedAccountId,
       totalAutomations,
       activeAutomations,
-      dmsSentToday,
-      dmsSentWeek,
+      dmsSentToday: countSent(todayStart),
+      dmsSentWeek: sentThisWeek.length,
       dmsSentMonth,
       dmsSkippedMonth: monthlyStatusSummary.skipped,
       dmsFailedMonth: monthlyStatusSummary.failed,
