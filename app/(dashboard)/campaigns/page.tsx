@@ -550,6 +550,16 @@ export default function CampaignsPage() {
                     {copiedId === auto.id ? t("Copied!") : t("Copy URL")}
                   </button>
                 )}
+                <Link
+                  href={`/campaigns/${auto.id}/edit`}
+                  aria-label={`${t("Edit")} ${auto.name}`}
+                  onPointerEnter={() =>
+                    router.prefetch(`/campaigns/${auto.id}/edit`, { kind: "full" })
+                  }
+                  className="shrink-0 rounded-full border border-border px-2.5 py-1 text-xs font-medium text-muted transition-colors hover:border-border-hover hover:text-foreground"
+                >
+                  {t("Edit")}
+                </Link>
                 {/* Toggle */}
                 <button
                   onClick={() => toggleActive(auto.id, enabled)}
