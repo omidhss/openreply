@@ -1,14 +1,26 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import Sidebar from "@/components/sidebar";
 import TopBar from "@/components/top-bar";
+import { readCache } from "@/lib/client-cache";
+import {
+  loadRecentPosts,
+  postLibraryKey,
+  POSTS_MAX_AGE_MS,
+} from "@/lib/recent-posts";
+
+// Accounts whose posts are loaded ahead. Kept low so that opening the app never
+// sends Instagram a burst of requests.
+const ACCOUNTS_LOADED_AHEAD = 3;
 
 interface DashboardShellProps {
   children: React.ReactNode;
   workspaceName: string;
   instagramUsername: string | null;
   instagramAccountCount: number;
+  /** Comma-separated, newest connection first. */
+  instagramAccountIds: string;
 }
 
 export default function DashboardShell({
@@ -16,8 +28,20 @@ export default function DashboardShell({
   workspaceName,
   instagramUsername,
   instagramAccountCount,
+  instagramAccountIds,
 }: DashboardShellProps) {
   const [sidebarOpen, setSidebarOpen] = useState(false);
+
+  // Post pictures are the slowest thing the campaign pages wait for, so start
+  // on them as soon as the dashboard opens.
+  useEffect(() => {
+    const ids = instagramAccountIds.split(",").filter(Boolean);
+    for (const id of ids.slice(0, ACCOUNTS_LOADED_AHEAD)) {
+      if (readCache(postLibraryKey(id), POSTS_MAX_AGE_MS).stale) {
+        void loadRecentPosts(id);
+      }
+    }
+  }, [instagramAccountIds]);
 
   return (
     // h-dvh, not h-screen: on mobile browsers the URL bar eats into 100vh, which

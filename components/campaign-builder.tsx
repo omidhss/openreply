@@ -20,6 +20,7 @@ import PostPicker from "@/components/post-picker";
 import StoryPicker from "@/components/story-picker";
 import CampaignPreview, { type PreviewTab } from "@/components/campaign-preview";
 import { readCache, writeCache } from "@/lib/client-cache";
+import { forgetPages } from "@/lib/page-cache";
 import { formatRomeInput } from "@/lib/campaigns/rome-time";
 import { campaignStatus, useCampaignTime } from "@/lib/campaigns/client-status";
 import type { InstagramStory } from "@/lib/instagram/read-stories";
@@ -82,6 +83,10 @@ interface LoadedCampaign {
   instagramAccountId: string;
   trackedLinks?: { destinationUrl: string; label?: string | null }[];
 }
+
+type PostUse = Pick<LoadedCampaign, "name" | "postId" | "instagramAccountId"> & {
+  id?: string;
+};
 
 interface CampaignBuilderProps {
   mode: "new" | "edit";
@@ -191,10 +196,22 @@ export default function CampaignBuilder({ mode, campaignId }: CampaignBuilderPro
   const [postThumb, setPostThumb] = useState<string | null>(null);
   const [postCaption, setPostCaption] = useState("");
 
+  // Which campaign uses which post, across all accounts.
+  const [postUses, setPostUses] = useState<PostUse[]>([]);
+
   // Post IDs already tied to another automation on this account, so the picker
   // can flag them and the user knows not to double-assign. Maps postId ->
-  // the campaign name using it (for the tooltip).
-  const [usedPosts, setUsedPosts] = useState<Record<string, string>>({});
+  // the campaign name using it (for the tooltip). The campaign being edited is
+  // excluded — its own post should read as selected, not "taken".
+  const usedPosts = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const use of postUses) {
+      if (!use.postId || use.instagramAccountId !== selectedAccountId) continue;
+      if (mode === "edit" && use.id === campaignId) continue;
+      map[use.postId] = use.name;
+    }
+    return map;
+  }, [postUses, selectedAccountId, mode, campaignId]);
 
   const [matchMode, setMatchMode] = useState<MatchMode>("specific");
   const [keywordText, setKeywordText] = useState("");
@@ -291,25 +308,29 @@ export default function CampaignBuilder({ mode, campaignId }: CampaignBuilderPro
 
   // Load accounts (both modes need them for the preview username + selector).
   useEffect(() => {
-    fetch("/api/dashboard/stats")
+    fetch("/api/instagram/accounts")
       .then((r) => r.json())
       .then((payload) => {
         if (!payload.success) return;
         const next: AccountOption[] = payload.data.instagramAccounts ?? [];
         setAccounts(next);
+        // When editing, the campaign itself decides the account.
+        if (mode === "edit") return;
         setSelectedAccountId(
           (prev) => prev || payload.data.selectedInstagramAccountId || next[0]?.id || ""
         );
       })
       .catch(() => setAccounts([]));
-  }, []);
+  }, [mode]);
 
-  // Prefill when editing.
+  // Load the campaigns once: they show which posts are taken and, when editing,
+  // prefill the form. Always fresh, so nobody edits an old version.
   useEffect(() => {
-    if (mode !== "edit" || !campaignId) return;
     fetch("/api/automations", { cache: "no-store" })
       .then((r) => r.json())
       .then((payload) => {
+        if (payload.success) setPostUses(payload.data as LoadedCampaign[]);
+        if (mode !== "edit" || !campaignId) return;
         if (!payload.success) return setNotFound(true);
         const c = (payload.data as LoadedCampaign[]).find((x) => x.id === campaignId);
         if (!c) return setNotFound(true);
@@ -364,34 +385,11 @@ export default function CampaignBuilder({ mode, campaignId }: CampaignBuilderPro
         setFollowUpMessage(c.followUpMessage ?? "");
         setFollowUpDelayMinutes(c.followUpDelayMinutes ?? 0);
       })
-      .catch(() => setNotFound(true))
+      .catch(() => {
+        if (mode === "edit") setNotFound(true);
+      })
       .finally(() => setLoading(false));
   }, [mode, campaignId]);
-
-  // Track which posts on the selected account are already assigned to an
-  // automation, so the picker can highlight them. The campaign being edited is
-  // excluded — its own post should read as selected, not "taken".
-  useEffect(() => {
-    if (!selectedAccountId) return;
-    let cancelled = false;
-    fetch("/api/automations", { cache: "no-store" })
-      .then((r) => r.json())
-      .then((payload) => {
-        if (cancelled || !payload.success) return;
-        const map: Record<string, string> = {};
-        for (const a of payload.data as LoadedCampaign[]) {
-          if (!a.postId) continue;
-          if (a.instagramAccountId !== selectedAccountId) continue;
-          if (mode === "edit" && a.id === campaignId) continue;
-          map[a.postId] = a.name;
-        }
-        setUsedPosts(map);
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, [selectedAccountId, mode, campaignId]);
 
   // Prefill the editable fields from one queued import row. The reel is left
   // unset so the user picks it per row.
@@ -545,13 +543,18 @@ export default function CampaignBuilder({ mode, campaignId }: CampaignBuilderPro
             });
       const data = await res.json();
       if (data.success) {
+        forgetPages();
         // The post we just assigned is now in use. Reflect it immediately so
         // the picker flags it on the next imported row — the fetch that builds
         // this map doesn't re-run while the builder stays mounted through the
         // import queue.
         if (isComment && triggerScope === "specific" && postId) {
-          const assignedPostId = postId;
-          setUsedPosts((prev) => ({ ...prev, [assignedPostId]: payload.name }));
+          const use = {
+            name: payload.name,
+            postId,
+            instagramAccountId: selectedAccountId,
+          };
+          setPostUses((prev) => [...prev, use]);
         }
         // Importing: advance to the next queued row instead of leaving.
         if (importQueue && importQueue.length > 1) {

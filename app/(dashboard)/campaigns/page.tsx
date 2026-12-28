@@ -7,11 +7,13 @@
  */
 
 import { useI18n } from "@/lib/i18n/provider";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import AccountSelect, { type AccountOption } from "@/components/account-select";
 import { readCache, writeCache } from "@/lib/client-cache";
+import { fetchPage, forgetPages, recall } from "@/lib/page-cache";
+import { loadRecentPosts } from "@/lib/recent-posts";
 import { campaignStatus, useCampaignTime } from "@/lib/campaigns/client-status";
 import { formatRomeInput } from "@/lib/campaigns/rome-time";
 import type { CampaignTrigger } from "@/app/generated/prisma/enums";
@@ -69,15 +71,28 @@ interface Campaign {
   };
 }
 
+interface AccountsData {
+  instagramAccounts: AccountOption[];
+}
+
+const CAMPAIGNS_URL = "/api/automations";
+const ACCOUNTS_URL = "/api/instagram/accounts";
+
 export default function CampaignsPage() {
   const { t, label } = useI18n();
   const router = useRouter();
   const now = useCampaignTime();
   const [actionError, setActionError] = useState<string | null>(null);
-  const [automations, setAutomations] = useState<Campaign[]>([]);
-  const [accounts, setAccounts] = useState<AccountOption[]>([]);
+  const [remembered] = useState(() => recall<Campaign[]>(CAMPAIGNS_URL));
+  const [automations, setAutomations] = useState<Campaign[]>(remembered ?? []);
+  const [accounts, setAccounts] = useState(
+    () => recall<AccountsData>(ACCOUNTS_URL)?.instagramAccounts ?? []
+  );
   const [selectedAccountId, setSelectedAccountId] = useState("all");
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(!remembered);
+  // Only the newest request may fill the list, so a slow one can't undo a
+  // change or show another account's campaigns.
+  const latestRequest = useRef(0);
   // postId -> current thumbnail URL, fetched live (Instagram URLs expire, so
   // they are never stored on the campaign).
   const [thumbnails, setThumbnails] = useState<Record<string, string>>({});
@@ -96,27 +111,27 @@ export default function CampaignsPage() {
   );
 
   const fetchAutomations = useCallback(async () => {
+    const thisRequest = ++latestRequest.current;
     try {
       const params = new URLSearchParams();
       if (selectedAccountId !== "all") {
         params.set("instagramAccountId", selectedAccountId);
       }
-      const res = await fetch(
-        `/api/automations${params.size ? `?${params}` : ""}`,
-        { cache: "no-store" }
+      const data = await fetchPage<Campaign[]>(
+        `${CAMPAIGNS_URL}${params.size ? `?${params}` : ""}`
       );
-      const data = await res.json();
-      if (data.success) setAutomations(data.data);
+      if (data.success && thisRequest === latestRequest.current) {
+        setAutomations(data.data);
+      }
     } catch (err) {
       console.error("Failed to fetch campaigns:", err);
     } finally {
-      setLoading(false);
+      if (thisRequest === latestRequest.current) setLoading(false);
     }
   }, [selectedAccountId]);
 
   useEffect(() => {
-    fetch("/api/dashboard/stats")
-      .then((res) => res.json())
+    fetchPage<AccountsData>(ACCOUNTS_URL)
       .then((payload) => {
         if (payload.success) setAccounts(payload.data.instagramAccounts ?? []);
       })
@@ -154,21 +169,7 @@ export default function CampaignsPage() {
     /* eslint-enable react-hooks/set-state-in-effect */
 
     Promise.all(
-      accountIds.map((accountId) =>
-        fetch(`/api/instagram/posts?instagramAccountId=${accountId}&limit=50`)
-          .then((res) => res.json())
-          .then((payload) =>
-            payload.success
-              ? (payload.data as {
-                  id: string;
-                  media_type?: string;
-                  media_url?: string;
-                  thumbnail_url?: string;
-                }[])
-              : []
-          )
-          .catch(() => [])
-      )
+      accountIds.map(async (accountId) => (await loadRecentPosts(accountId)) ?? [])
     ).then((lists) => {
       if (cancelled) return;
       const thumbs: Record<string, string> = {};
@@ -217,6 +218,7 @@ export default function CampaignsPage() {
       });
       const result = await response.json();
       if (!result.success) return setActionError(result.error || t("Could not update campaign."));
+      forgetPages();
       await fetchAutomations();
     } catch {
       setActionError(t("Could not update campaign."));
@@ -241,8 +243,12 @@ export default function CampaignsPage() {
   async function deleteAutomation(id: string) {
     if (!confirm(t("Delete this campaign? This cannot be undone."))) return;
     try {
-      await fetch(`/api/automations?id=${id}`, { method: "DELETE" });
+      const res = await fetch(`/api/automations?id=${id}`, { method: "DELETE" });
       setAutomations((prev) => prev.filter((a) => a.id !== id));
+      if (res.ok) {
+        forgetPages();
+        void fetchAutomations();
+      }
     } catch (err) {
       console.error("Failed to delete:", err);
     }
@@ -258,8 +264,10 @@ export default function CampaignsPage() {
         method: "POST",
       });
       const data = await res.json();
-      if (data.success) void fetchAutomations();
-      else console.error("Duplicate failed:", data.error);
+      if (data.success) {
+        forgetPages();
+        void fetchAutomations();
+      } else console.error("Duplicate failed:", data.error);
     } catch (err) {
       console.error("Failed to duplicate:", err);
     }
@@ -316,6 +324,7 @@ export default function CampaignsPage() {
           </Link>
           <Link
             href="/campaigns/new"
+            prefetch
             className="flex-1 rounded bg-accent px-4 py-2 text-center text-sm font-medium text-white hover:bg-accent-hover sm:flex-none"
           >
             {t("New Campaign")}
@@ -385,6 +394,9 @@ export default function CampaignsPage() {
           <div
             key={auto.id}
             onClick={() => router.push(`/campaigns/${auto.id}`)}
+            onPointerEnter={() =>
+              router.prefetch(`/campaigns/${auto.id}`, { kind: "full" })
+            }
             className="panel rounded p-4 hover:border-border-hover transition-all cursor-pointer"
           >
             {/* Wraps rather than compressing: on a phone the action buttons drop

@@ -2,7 +2,8 @@
 
 import LanguageSwitcher from "@/components/language-switcher";
 import { useI18n } from "@/lib/i18n/provider";
-import { Suspense, useEffect, useState } from "react";
+import { Suspense, useEffect, useRef, useState } from "react";
+import { fetchPage, forgetPages, recall } from "@/lib/page-cache";
 import type { AccountOption } from "@/components/account-select";
 import { ZernioConnection } from "@/components/zernio-connection";
 import { InstagramConnectNotice } from "@/components/instagram-connect-notice";
@@ -28,6 +29,9 @@ interface SettingsData {
   >;
 }
 
+const STATS_URL = "/api/dashboard/stats";
+const MEMBERS_URL = "/api/workspace/members";
+
 interface WorkspaceMembersData {
   currentUserRole: "OWNER" | "ADMIN" | "MEMBER";
   members: Array<{
@@ -51,11 +55,13 @@ interface WorkspaceMembersData {
 
 export default function SettingsPage() {
   const { t, label, locale } = useI18n();
-  const [data, setData] = useState<SettingsData | null>(null);
-  const [membersData, setMembersData] = useState<WorkspaceMembersData | null>(
-    null
+  const [data, setData] = useState(() => recall<SettingsData>(STATS_URL));
+  const [membersData, setMembersData] = useState(() =>
+    recall<WorkspaceMembersData>(MEMBERS_URL)
   );
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(!data || !membersData);
+  // Set once an invitation changes, so a slower first load can't undo it.
+  const membersChanged = useRef(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [inviteEmail, setInviteEmail] = useState("");
   const [inviteRole, setInviteRole] = useState<"ADMIN" | "MEMBER">("MEMBER");
@@ -63,19 +69,20 @@ export default function SettingsPage() {
 
   useEffect(() => {
     Promise.all([
-      fetch("/api/dashboard/stats").then((res) => res.json()),
-      fetch("/api/workspace/members").then((res) => res.json()),
+      fetchPage<SettingsData>(STATS_URL),
+      fetchPage<WorkspaceMembersData>(MEMBERS_URL),
     ])
       .then(([statsPayload, membersPayload]) => {
         if (statsPayload.success) setData(statsPayload.data);
-        if (membersPayload.success) setMembersData(membersPayload.data);
+        if (membersPayload.success && !membersChanged.current) {
+          setMembersData(membersPayload.data);
+        }
       })
       .finally(() => setLoading(false));
   }, []);
 
   async function refreshMembers() {
-    const res = await fetch("/api/workspace/members");
-    const payload = await res.json();
+    const payload = await fetchPage<WorkspaceMembersData>(MEMBERS_URL);
     if (payload.success) setMembersData(payload.data);
   }
 
@@ -104,6 +111,8 @@ export default function SettingsPage() {
     });
     const payload = await res.json();
     if (payload.success) {
+      membersChanged.current = true;
+      forgetPages();
       setMembersData(payload.data);
       setInviteEmail("");
     } else {
@@ -119,6 +128,8 @@ export default function SettingsPage() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ invitationId }),
     });
+    membersChanged.current = true;
+    forgetPages();
     await refreshMembers();
     setBusy(null);
   }

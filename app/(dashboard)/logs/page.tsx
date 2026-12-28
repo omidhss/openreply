@@ -10,6 +10,7 @@ import { useI18n } from "@/lib/i18n/provider";
 import { useEffect, useState, useCallback } from "react";
 import AccountSelect, { type AccountOption } from "@/components/account-select";
 import StatusBadge from "@/components/status-badge";
+import { fetchPage, recall } from "@/lib/page-cache";
 
 interface DmLog {
   id: string;
@@ -30,6 +31,19 @@ interface Pagination {
   totalPages: number;
 }
 
+interface LogsData {
+  logs: DmLog[];
+  pagination: Pagination;
+}
+
+interface AccountsData {
+  instagramAccounts: AccountOption[];
+}
+
+const ACCOUNTS_URL = "/api/instagram/accounts";
+// What the page asks for before any filter is chosen.
+const FIRST_PAGE_URL = "/api/logs?page=1&limit=20";
+
 const STATUS_FILTERS = [
   "ALL",
   "SENT",
@@ -42,12 +56,17 @@ const STATUS_FILTERS = [
 
 export default function LogsPage() {
   const { t, label, locale } = useI18n();
-  const [logs, setLogs] = useState<DmLog[]>([]);
-  const [pagination, setPagination] = useState<Pagination | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [remembered] = useState(() => recall<LogsData>(FIRST_PAGE_URL));
+  const [logs, setLogs] = useState<DmLog[]>(remembered?.logs ?? []);
+  const [pagination, setPagination] = useState<Pagination | null>(
+    remembered?.pagination ?? null
+  );
+  const [loading, setLoading] = useState(!remembered);
   const [error, setError] = useState(false);
   const [statusFilter, setStatusFilter] = useState("ALL");
-  const [accounts, setAccounts] = useState<AccountOption[]>([]);
+  const [accounts, setAccounts] = useState(
+    () => recall<AccountsData>(ACCOUNTS_URL)?.instagramAccounts ?? []
+  );
   const [selectedAccountId, setSelectedAccountId] = useState("all");
   const [page, setPage] = useState(1);
 
@@ -59,10 +78,9 @@ export default function LogsPage() {
         params.set("instagramAccountId", selectedAccountId);
       }
 
-      const res = await fetch(`/api/logs?${params}`, { cache: "no-store", signal });
-      const data = await res.json();
+      const data = await fetchPage<LogsData>(`/api/logs?${params}`, signal);
       if (!signal.aborted) {
-        if (!res.ok || !data.success) throw new Error("Log request failed");
+        if (!data.success) throw new Error("Log request failed");
         setLogs(data.data.logs);
         setPagination(data.data.pagination);
         setError(false);
@@ -75,8 +93,7 @@ export default function LogsPage() {
   }, [page, statusFilter, selectedAccountId]);
 
   useEffect(() => {
-    fetch("/api/dashboard/stats")
-      .then((res) => res.json())
+    fetchPage<AccountsData>(ACCOUNTS_URL)
       .then((payload) => {
         if (payload.success) setAccounts(payload.data.instagramAccounts ?? []);
       })

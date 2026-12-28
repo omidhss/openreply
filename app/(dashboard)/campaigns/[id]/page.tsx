@@ -9,11 +9,13 @@
  */
 
 import { useI18n } from "@/lib/i18n/provider";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
 import Link from "next/link";
 import CampaignPreview, { type PreviewTab } from "@/components/campaign-preview";
 import { campaignStatus, useCampaignTime } from "@/lib/campaigns/client-status";
+import { fetchPage, forgetPages, recall } from "@/lib/page-cache";
+import { loadRecentPosts } from "@/lib/recent-posts";
 import { formatRomeInput } from "@/lib/campaigns/rome-time";
 import type { CampaignTrigger } from "@/app/generated/prisma/enums";
 
@@ -65,6 +67,8 @@ interface Campaign {
   };
 }
 
+const CAMPAIGNS_URL = "/api/automations";
+
 type Tab = "insights" | "preview";
 
 export default function CampaignDetailPage() {
@@ -73,8 +77,10 @@ export default function CampaignDetailPage() {
   const { id } = useParams<{ id: string }>();
   const now = useCampaignTime();
 
-  const [campaign, setCampaign] = useState<Campaign | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [campaign, setCampaign] = useState<Campaign | null>(
+    () => recall<Campaign[]>(CAMPAIGNS_URL)?.find((c) => c.id === id) ?? null
+  );
+  const [loading, setLoading] = useState(!campaign);
   const [notFound, setNotFound] = useState(false);
   const [avatarUrl, setAvatarUrl] = useState<string | null>(null);
   const [postThumb, setPostThumb] = useState<string | null>(null);
@@ -83,22 +89,42 @@ export default function CampaignDetailPage() {
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
 
-  useEffect(() => {
-    fetch("/api/automations", { cache: "no-store" })
-      .then((r) => r.json())
-      .then((payload) => {
-        if (!payload.success) return setNotFound(true);
-        const found = (payload.data as Campaign[]).find((c) => c.id === id);
-        if (!found) return setNotFound(true);
-        setCampaign(found);
-      })
-      .catch(() => setNotFound(true))
-      .finally(() => setLoading(false));
+  // Only the newest request may fill the page, so one that started before Stop
+  // or Resume can't put the old status back.
+  const latestRequest = useRef(0);
+
+  const loadCampaign = useCallback(async () => {
+    const thisRequest = ++latestRequest.current;
+    let campaigns: Campaign[] | null = null;
+    try {
+      const payload = await fetchPage<Campaign[]>(CAMPAIGNS_URL);
+      if (payload.success) campaigns = payload.data;
+    } catch {
+      // Keep showing the campaign if there is one; without one, the page says
+      // it wasn't found.
+    }
+    if (thisRequest !== latestRequest.current) return;
+    if (campaigns) {
+      const found = campaigns.find((c) => c.id === id);
+      if (found) setCampaign(found);
+      else setNotFound(true);
+    }
+    setLoading(false);
   }, [id]);
 
   useEffect(() => {
-    if (!campaign) return;
-    const acct = campaign.instagramAccountId;
+    const timer = window.setTimeout(() => void loadCampaign(), 0);
+    return () => {
+      window.clearTimeout(timer);
+      latestRequest.current += 1;
+    };
+  }, [loadCampaign]);
+
+  const acct = campaign?.instagramAccountId;
+  const postId = campaign?.postId;
+
+  useEffect(() => {
+    if (!acct) return;
     fetch(`/api/instagram/profile?instagramAccountId=${acct}`)
       .then((r) => r.json())
       .then((d) =>
@@ -106,23 +132,13 @@ export default function CampaignDetailPage() {
       )
       .catch(() => setAvatarUrl(null));
 
-    if (campaign.postId) {
-      fetch(`/api/instagram/posts?instagramAccountId=${acct}&limit=50`)
-        .then((r) => r.json())
-        .then((payload) => {
-          if (!payload.success) return;
-          const hit = (
-            payload.data as {
-              id: string;
-              thumbnail_url?: string;
-              media_url?: string;
-            }[]
-          ).find((p) => p.id === campaign.postId);
-          setPostThumb(hit?.thumbnail_url ?? hit?.media_url ?? null);
-        })
-        .catch(() => setPostThumb(null));
+    if (postId) {
+      void loadRecentPosts(acct).then((posts) => {
+        const hit = posts?.find((p) => p.id === postId);
+        setPostThumb(hit?.thumbnail_url ?? hit?.media_url ?? null);
+      });
     }
-  }, [campaign]);
+  }, [acct, postId]);
 
   async function toggleActive() {
     if (!campaign) return;
@@ -137,7 +153,9 @@ export default function CampaignDetailPage() {
       });
       const result = await response.json();
       if (!result.success) return setActionError(result.error || t("Could not update campaign."));
+      forgetPages();
       setCampaign({ ...campaign, isActive: result.data.isActive, expiresAt: result.data.expiresAt });
+      void loadCampaign();
     } catch {
       setActionError(t("Could not update campaign."));
     } finally {
@@ -338,6 +356,7 @@ export default function CampaignDetailPage() {
           <div className="flex items-center gap-2">
             <Link
               href={`/campaigns/${campaign.id}/edit`}
+              prefetch
               className="rounded border border-border px-3 py-1.5 text-sm text-muted hover:text-foreground"
             >
               {t("Edit")}

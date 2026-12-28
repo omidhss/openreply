@@ -75,6 +75,8 @@ export default function Sidebar({
               <Link
                 key={item.href}
                 href={item.href}
+                // Loads the page's code ahead, so a click doesn't wait for it.
+                prefetch
                 onClick={onClose}
                 aria-current={isActive ? "page" : undefined}
                 className={`

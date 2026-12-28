@@ -8,9 +8,13 @@
 
 import { useI18n } from "@/lib/i18n/provider";
 import { useEffect, useState } from "react";
+import Link from "next/link";
 import AccountSelect, { type AccountOption } from "@/components/account-select";
 import StatCard from "@/components/stat-card";
 import StatusBadge from "@/components/status-badge";
+import { fetchPage, recall } from "@/lib/page-cache";
+
+const STATS_URL = "/api/dashboard/stats";
 
 interface DashboardStats {
   userName: string | null;
@@ -43,8 +47,10 @@ interface DashboardStats {
 
 export default function DashboardPage() {
   const { t, label } = useI18n();
-  const [stats, setStats] = useState<DashboardStats | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [stats, setStats] = useState(() =>
+    recall<DashboardStats>(STATS_URL)
+  );
+  const [loading, setLoading] = useState(!stats);
   const [selectedAccountId, setSelectedAccountId] = useState("all");
 
   useEffect(() => {
@@ -53,13 +59,21 @@ export default function DashboardPage() {
       params.set("instagramAccountId", selectedAccountId);
     }
 
-    fetch(`/api/dashboard/stats${params.size ? `?${params}` : ""}`)
-      .then((r) => r.json())
-      .then((data) => {
-        if (data.success) setStats(data.data);
+    // Only the latest selection may fill the page.
+    let cancelled = false;
+    fetchPage<DashboardStats>(
+      `${STATS_URL}${params.size ? `?${params}` : ""}`
+    )
+      .then((payload) => {
+        if (!cancelled && payload.success) setStats(payload.data);
       })
       .catch(console.error)
-      .finally(() => setLoading(false));
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [selectedAccountId]);
 
   function handleAccountChange(accountId: string) {
@@ -100,9 +114,9 @@ export default function DashboardPage() {
             {" · "}
             {t(stats?.contactsCount === 1 ? "{count} contact" : "{count} contacts", { count: stats?.contactsCount ?? 0 })}
             {" · "}
-            <a href="/logs" className="text-accent hover:underline">
+            <Link href="/logs" className="text-accent hover:underline">
               {t("See activity")}
-            </a>
+            </Link>
           </p>
         </div>
         {stats && stats.instagramAccounts.length > 1 && (

@@ -12,6 +12,7 @@
 import { useI18n } from "@/lib/i18n/provider";
 import { useEffect, useState } from "react";
 import { readCache, writeCache } from "@/lib/client-cache";
+import { postLibraryKey, POSTS_MAX_AGE_MS } from "@/lib/recent-posts";
 
 const PAGE_SIZE = 60;
 
@@ -68,8 +69,8 @@ export default function PostPicker({
     params.set("all", "true");
 
     // Show the cached library instantly (stale-while-revalidate), then refresh.
-    const cacheKey = `ig-posts:${instagramAccountId ?? "default"}`;
-    const cached = readCache<InstagramPost[]>(cacheKey, 15 * 60 * 1000);
+    const cacheKey = postLibraryKey(instagramAccountId);
+    const cached = readCache<InstagramPost[]>(cacheKey, POSTS_MAX_AGE_MS);
     // Hydrating state from cache is a legitimate effect use here.
     /* eslint-disable react-hooks/set-state-in-effect */
     if (cached.data) {

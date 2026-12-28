@@ -14,6 +14,7 @@ import { useEffect, useState } from "react";
 import AccountSelect from "@/components/account-select";
 import StatCard from "@/components/stat-card";
 import FollowerChart from "@/components/follower-chart";
+import { fetchPage, recall } from "@/lib/page-cache";
 import type { OverviewResponse } from "@/app/api/instagram/overview/route";
 
 function formatNumber(n: number | null, locale: Locale): string {
@@ -35,13 +36,17 @@ const COUNT_OPTIONS = [
   { value: "all", label: "All time" },
 ] as const;
 
+const DEFAULT_COUNT = "50";
+
 export default function OverviewPage() {
   const { t, locale } = useI18n();
-  const [data, setData] = useState<OverviewResponse | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [data, setData] = useState(() =>
+    recall<OverviewResponse>(`/api/instagram/overview?count=${DEFAULT_COUNT}`)
+  );
+  const [loading, setLoading] = useState(!data);
   const [error, setError] = useState<string | null>(null);
   const [selectedAccountId, setSelectedAccountId] = useState("all");
-  const [count, setCount] = useState("50");
+  const [count, setCount] = useState<string>(DEFAULT_COUNT);
 
   useEffect(() => {
     const params = new URLSearchParams();
@@ -50,9 +55,11 @@ export default function OverviewPage() {
     }
     params.set("count", count);
 
-    fetch(`/api/instagram/overview?${params}`)
-      .then((r) => r.json())
+    // Only the latest selection may fill the page.
+    let cancelled = false;
+    fetchPage<OverviewResponse>(`/api/instagram/overview?${params}`)
       .then((res) => {
+        if (cancelled) return;
         if (res.success) {
           setData(res.data);
           setError(null);
@@ -60,8 +67,15 @@ export default function OverviewPage() {
           setError(res.error ?? "Failed to load overview");
         }
       })
-      .catch(() => setError("Failed to load overview"))
-      .finally(() => setLoading(false));
+      .catch(() => {
+        if (!cancelled) setError("Failed to load overview");
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [selectedAccountId, count]);
 
   function handleAccountChange(accountId: string) {
